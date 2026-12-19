@@ -40,4 +40,11 @@ async function resolvePublic(host) {
     if (!ALLOW_PRIVATE && isPrivate(host)) throw new Error('Private addresses are blocked');
     return host;
   }
-  const list = await dns.lookup(host, { a
+  const list = await dns.lookup(host, { all: true });
+  if (!list.length) throw new Error('No DNS records');
+  const pub = ALLOW_PRIVATE ? list : list.filter(r => !isPrivate(r.address));
+  if (!pub.length) throw new Error('Host resolves to a private address');
+  return pub[0].address;
+}
+
+module.exports = { cleanHost, validHost, resolvePublic, isPrivate };
