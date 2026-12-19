@@ -1,0 +1,9 @@
+{
+  "name": "clytonic-tech",
+  "version": "1.0.0",
+  "description": "Clytonic Tech: SNI host scanner and network toolkit for developers",
+  "main": "server.js",
+  "scripts": { "start": "node server.js", "check": "node --check server.js && node --check lib/scanner.js && node --check lib/guard.js" },
+  "engines": { "node": ">=18" },
+  "license": "MIT"
+}
