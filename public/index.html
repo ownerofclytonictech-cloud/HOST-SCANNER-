@@ -214,3 +214,224 @@ chmod +x clytonic-vpn.sh
 
 </main>
 <script>
+const $ = id => document.getElementById(id);
+const keyEl = $('key'); keyEl.value = sessionStorage.getItem('ck') || '';
+keyEl.addEventListener('input', () => sessionStorage.setItem('ck', keyEl.value));
+const usrEl = $('usr'); usrEl.value = sessionStorage.getItem('cu') || '';
+usrEl.addEventListener('input', () => sessionStorage.setItem('cu', usrEl.value));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function api(path, data) {
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-access-key': keyEl.value, 'x-access-user': usrEl.value }, body: JSON.stringify(data) });
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); }
+  return r;
+}
+function msg(el, text, err) { el.innerHTML = text ? `<div class="msg ${err ? 'err' : ''}">${esc(text)}</div>` : ''; }
+
+// ---- tabs ----
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('#tabs button').forEach(x => x.setAttribute('aria-selected', x === b));
+  document.querySelectorAll('main > section').forEach(s => s.hidden = s.id !== 't-' + b.dataset.t);
+});
+
+// ---- scanner ----
+let results = [], selected = new Set(), ctrl = null, sortKey = null, sortDir = 1;
+const hostList = () => [...new Set($('hosts').value.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean))];
+$('hosts').addEventListener('input', () => $('hostCount').textContent = hostList().length + ' hosts');
+$('loadList').onclick = () => $('listFile').click();
+$('listFile').onchange = async e => { const f = e.target.files[0]; if (!f) return; $('hosts').value = await f.text(); $('hosts').dispatchEvent(new Event('input')); };
+
+function view() {
+  let list = results.filter(r => $('filter').value === 'all' || ($('filter').value === 'ok') === r.ok);
+  if (sortKey) list = [...list].sort((a, b) => { const x = val(a, sortKey), y = val(b, sortKey); return (x > y ? 1 : x < y ? -1 : 0) * sortDir; });
+  return list;
+}
+const val = (r, k) => k === 'certDays' ? (r.cert ? r.cert.daysLeft : -1e9) : (r[k] ?? (typeof r[k] === 'number' ? 0 : ''));
+function render() {
+  const list = view();
+  $('rows').innerHTML = list.length ? list.map(r => `<tr class="${selected.has(r.sni) ? 'sel' : ''}">
+    <td><input type="checkbox" data-h="${esc(r.sni)}" ${selected.has(r.sni) ? 'checked' : ''} aria-label="Select ${esc(r.sni)}"></td>
+    <td class="h">${esc(r.sni)}</td><td><span class="pill ${r.ok ? 'ok' : 'bad'}">${r.ok ? 'working' : 'failed'}</span></td>
+    <td>${r.totalMs != null ? r.totalMs + ' ms' : ''}</td><td>${esc(r.tls)}</td><td>${esc(r.alpn)}</td><td>${esc(r.httpStatus)}</td>
+    <td>${r.cert ? r.cert.daysLeft : ''}</td><td>${esc(r.error || (r.trusted === false ? 'untrusted cert' : ''))}</td></tr>`).join('')
+    : '<tr><td colspan="9" style="color:var(--muted)">Nothing to show.</td></tr>';
+  $('selCount').textContent = selected.size + ' selected';
+}
+$('rows').addEventListener('change', e => { const h = e.target.dataset.h; if (!h) return; e.target.checked ? selected.add(h) : selected.delete(h); render(); });
+$('all').onchange = e => { view().forEach(r => e.target.checked ? selected.add(r.sni) : selected.delete(r.sni)); render(); };
+$('selOk').onclick = () => { results.filter(r => r.ok).forEach(r => selected.add(r.sni)); render(); };
+$('selNone').onclick = () => { selected.clear(); $('all').checked = false; render(); };
+$('filter').onchange = render;
+document.querySelectorAll('th[data-k]').forEach(th => th.onclick = () => { sortDir = sortKey === th.dataset.k ? -sortDir : 1; sortKey = th.dataset.k; render(); });
+
+$('start').onclick = async () => {
+  const hosts = hostList(); if (!hosts.length) return msg($('scanMsg'), 'Add at least one host.', true);
+  results = []; selected.clear(); render(); msg($('scanMsg'), '');
+  let ok = 0, bad = 0; $('sTotal').textContent = hosts.length; $('sDone').textContent = 0; $('sOk').textContent = 0; $('sBad').textContent = 0; $('prog').style.width = '0';
+  ctrl = new AbortController(); $('start').disabled = true; $('stop').disabled = false;
+  try {
+    const r = await fetch('/api/scan', { method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json', 'x-access-key': keyEl.value, 'x-access-user': usrEl.value },
+      body: JSON.stringify({ hosts, target: $('target').value, port: $('port').value, timeout: $('timeout').value, concurrency: $('conc').value, http: $('http').checked }) });
+    if (!r.ok) throw new Error((await r.json()).error || r.statusText);
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '', n = 0, last = 0;
+    for (;;) {
+      const { done, value } = await rd.read(); if (done) break;
+      buf += dec.decode(value, { stream: true }); const lines = buf.split('\n'); buf = lines.pop();
+      for (const l of lines) { if (!l) continue; const o = JSON.parse(l); results.push(o); n++; o.ok ? ok++ : bad++; }
+      $('sDone').textContent = n; $('sOk').textContent = ok; $('sBad').textContent = bad; $('prog').style.width = (n / hosts.length * 100) + '%';
+      if (Date.now() - last > 250) { render(); last = Date.now(); }
+    }
+    render();
+  } catch (e) { if (e.name !== 'AbortError') msg($('scanMsg'), e.message, true); else msg($('scanMsg'), 'Scan stopped.'); }
+  finally { $('start').disabled = false; $('stop').disabled = true; render(); }
+};
+$('stop').onclick = () => ctrl && ctrl.abort();
+
+const chosen = () => results.filter(r => selected.has(r.sni));
+const dl = (name, text, type) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
+const pickRows = () => chosen().length ? chosen() : results;
+$('copySel').onclick = async () => { const t = pickRows().filter(r => r.ok || selected.size).map(r => r.sni).join('\n'); try { await navigator.clipboard.writeText(t); msg($('scanMsg'), 'Copied ' + t.split('\n').filter(Boolean).length + ' hosts.'); } catch (_) { msg($('scanMsg'), 'Copy blocked by the browser.', true); } };
+$('jsn').onclick = () => dl('clytonic-scan.json', JSON.stringify(pickRows(), null, 2), 'application/json');
+$('csv').onclick = () => {
+  const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const head = ['host', 'ip', 'port', 'working', 'total_ms', 'tls', 'cipher', 'alpn', 'http_status', 'server', 'cert_subject', 'cert_days_left', 'error'];
+  const rows = pickRows().map(r => [r.sni, r.ip, r.port, r.ok, r.totalMs, r.tls, r.cipher, r.alpn, r.httpStatus, r.server, r.cert && r.cert.subject, r.cert && r.cert.daysLeft, r.error].map(q).join(','));
+  dl('clytonic-scan.csv', [head.join(','), ...rows].join('\n'), 'text/csv');
+};
+
+// ---- certificate ----
+$('certGo').onclick = async () => {
+  const out = $('certOut'); msg(out, 'Inspecting...');
+  try {
+    const d = await (await api('/api/cert', { host: $('certHost').value, port: $('certPort').value })).json();
+    if (!d.ok) return msg(out, 'Handshake failed: ' + (d.error || 'unknown'), true);
+    const kv = (o) => '<dl class="kv">' + o.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(Array.isArray(v) ? v.join(', ') : v)}</dd>`).join('') + '</dl>';
+    out.innerHTML = '<div class="msg">' + kv([['IP', d.ip], ['TLS', d.tls], ['Cipher', d.cipher], ['ALPN', d.alpn], ['TCP / TLS time', d.tcpMs + ' / ' + d.tlsMs + ' ms'], ['Trusted', d.trusted ? 'yes' : 'no: ' + d.trustError], ['HTTP', d.httpStatus], ['Server', d.server], ['Redirect', d.location]].filter(x => x[1] != null && x[1] !== '')) + '</div>' +
+      (d.chain || []).map((c, i) => `<div class="msg"><b>${i === 0 ? 'Leaf' : 'Chain ' + i}</b>` + kv([['Subject', c.subject], ['Issuer', c.issuer], ['Valid from', c.validFrom], ['Valid to', c.validTo], ['Days left', c.daysLeft], ['Names', c.san], ['SHA-256', c.fingerprint256]]) + '</div>').join('');
+  } catch (e) { msg(out, e.message, true); }
+};
+
+// ---- dns ----
+$('dnsGo').onclick = async () => {
+  const out = $('dnsOut'); msg(out, 'Looking up...');
+  try {
+    if (/^\d+\.\d+\.\d+\.\d+$/.test($('dnsHost').value.trim())) {
+      const r = await (await api('/api/reverse', { ip: $('dnsHost').value })).json();
+      return out.innerHTML = '<div class="msg"><dl class="kv"><dt>PTR</dt><dd>' + (r.names.length ? r.names.map(esc).join('<br>') : '<span class="sub">none</span>') + '</dd></dl></div>';
+    }
+    const d = await (await api('/api/dns', { host: $('dnsHost').value })).json();
+    const fmt = (t, v) => t === 'MX' ? v.map(m => m.priority + ' ' + m.exchange) : t === 'TXT' ? v.map(x => x.join('')) : v;
+    out.innerHTML = '<div class="msg"><dl class="kv">' + Object.entries(d.records).map(([t, v]) => `<dt>${t}</dt><dd>${v.length ? fmt(t, v).map(esc).join('<br>') : '<span class="sub">none</span>'}</dd>`).join('') + '</dl></div>';
+  } catch (e) { msg(out, e.message, true); }
+};
+
+// ---- ports ----
+$('pGo').onclick = async () => {
+  const out = $('pOut'); msg(out, 'Checking...');
+  try {
+    const ports = $('pList').value.split(/[\s,]+/).filter(Boolean).map(Number);
+    const d = await (await api('/api/ports', { host: $('pHost').value, ports })).json();
+    out.innerHTML = `<div class="msg">${esc(d.host)} (${esc(d.ip)})</div><div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>Port</th><th>State</th><th>Time</th></tr></thead><tbody>` +
+      d.results.map(r => `<tr><td>${r.port}</td><td><span class="pill ${r.open ? 'ok' : 'bad'}">${r.open ? 'open' : r.state}</span></td><td>${r.ms != null ? r.ms + ' ms' : ''}</td></tr>`).join('') + '</tbody></table></div>';
+  } catch (e) { msg(out, e.message, true); }
+};
+
+// ---- redirects ----
+$('trGo').onclick = async () => {
+  const out = $('trOut'); msg(out, 'Tracing...');
+  try {
+    const d = await (await api('/api/trace', { url: $('trUrl').value })).json();
+    const stat = s => s == null ? 'failed' : s;
+    out.innerHTML = '<div class="tablewrap" style="margin-top:12px"><table><thead><tr><th>Hop</th><th>URL</th><th>Status</th><th>IP</th><th>Time</th></tr></thead><tbody>' +
+      d.hops.map((x, i) => `<tr><td>${i + 1}</td><td class="h" style="white-space:normal;word-break:break-all">${esc(x.url)}</td><td><span class="pill ${x.status && x.status < 400 ? 'ok' : 'bad'}">${esc(x.error || stat(x.status))}</span></td><td>${esc(x.ip)}</td><td>${x.ms} ms</td></tr>`).join('') + '</tbody></table></div>' +
+      (d.tooMany ? '<div class="msg err">Stopped after 10 redirects. This site may be redirecting in a loop.</div>' : '') +
+      `<div class="row"><a class="btn" style="text-decoration:none" href="${esc(d.final)}" target="_blank" rel="noopener noreferrer">Open final page</a></div>` +
+      '<div class="tablewrap" style="margin-top:12px"><table><thead><tr><th>Security header</th><th>Status</th><th>Value</th></tr></thead><tbody>' +
+      d.audit.map(a => `<tr><td>${esc(a.header)}</td><td><span class="pill ${a.present ? 'ok' : 'bad'}">${a.present ? 'set' : 'missing'}</span></td><td class="h" style="white-space:normal;word-break:break-all">${esc(a.value || '')}</td></tr>`).join('') + '</tbody></table></div>';
+  } catch (e) { msg(out, e.message, true); }
+};
+
+// ---- TLS versions ----
+$('tvGo').onclick = async () => {
+  const out = $('tvOut'); msg(out, 'Testing...');
+  try {
+    const d = await (await api('/api/tlsversions', { host: $('tvHost').value, port: $('tvPort').value })).json();
+    out.innerHTML = `<div class="msg">${esc(d.host)} (${esc(d.ip)}:${d.port})</div><div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>Version</th><th>Accepted</th><th>Cipher</th></tr></thead><tbody>` +
+      d.versions.map(v => { const old = v.version === 'TLSv1' || v.version === 'TLSv1.1'; return `<tr><td>${v.version}</td><td><span class="pill ${v.supported === old ? 'bad' : 'ok'}">${v.supported ? 'yes' : 'no'}</span></td><td>${esc(v.cipher || '')}</td></tr>`; }).join('') + '</tbody></table></div>' +
+      '<p class="note" style="margin-top:10px">TLS 1.0 and 1.1 are deprecated. Accepting them is flagged in red.</p>';
+  } catch (e) { msg(out, e.message, true); }
+};
+
+// ---- subdomains ----
+let subFound = [];
+$('sbGo').onclick = async () => {
+  const out = $('sbOut'); msg(out, 'Checking about 90 names...'); $('sbGo').disabled = true;
+  try {
+    const d = await (await api('/api/subdomains', { domain: $('sbDom').value })).json();
+    subFound = d.found.map(x => x.name); $('sbCopy').disabled = $('sbScan').disabled = !subFound.length;
+    out.innerHTML = d.found.length ? '<div class="tablewrap" style="margin-top:12px"><table><thead><tr><th>Name</th><th>A</th><th>AAAA</th><th>CNAME</th></tr></thead><tbody>' +
+      d.found.map(x => `<tr><td class="h">${esc(x.name)}</td><td>${esc(x.a.join(', '))}</td><td>${esc(x.aaaa.join(', '))}</td><td>${esc(x.cname.join(', '))}</td></tr>`).join('') + '</tbody></table></div>'
+      : '<div class="msg">No common subdomains found for ' + esc(d.domain) + '.</div>';
+  } catch (e) { msg(out, e.message, true); }
+  $('sbGo').disabled = false;
+};
+$('sbCopy').onclick = () => navigator.clipboard.writeText(subFound.join('\n')).then(() => msg($('sbOut'), 'Copied ' + subFound.length + ' names.'), () => msg($('sbOut'), 'Copy blocked by the browser.', true));
+$('sbScan').onclick = () => { $('hosts').value = subFound.join('\n'); $('hosts').dispatchEvent(new Event('input')); document.querySelector('#tabs button[data-t=scan]').click(); };
+
+// ---- VPN copy buttons ----
+document.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => navigator.clipboard.writeText($(b.dataset.copy).textContent).then(() => { b.textContent = 'Copied'; setTimeout(() => b.textContent = 'Copy step ' + b.dataset.copy.slice(-1), 1500); }, () => {}));
+
+// ---- encrypt / decrypt (client side) ----
+const MAGIC = new TextEncoder().encode('CLYT1'), ITER = 600000;
+async function deriveKey(pass, salt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: ITER, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function encryptFile(file, pass) {
+  const name = new TextEncoder().encode(file.name), data = new Uint8Array(await file.arrayBuffer());
+  const plain = new Uint8Array(2 + name.length + data.length);
+  plain[0] = name.length >> 8; plain[1] = name.length & 255; plain.set(name, 2); plain.set(data, 2 + name.length);
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await deriveKey(pass, salt), plain));
+  const out = new Uint8Array(MAGIC.length + 28 + ct.length);
+  out.set(MAGIC, 0); out.set(salt, 5); out.set(iv, 21); out.set(ct, 33);
+  return out;
+}
+async function decryptFile(file, pass) {
+  const b = new Uint8Array(await file.arrayBuffer());
+  if (b.length < 50 || MAGIC.some((v, i) => b[i] !== v)) throw new Error('Not a Clytonic encrypted file');
+  let plain;
+  try { plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b.slice(21, 33) }, await deriveKey(pass, b.slice(5, 21)), b.slice(33))); }
+  catch (_) { throw new Error('Wrong password or the file was changed'); }
+  const n = (plain[0] << 8) | plain[1];
+  return { name: new TextDecoder().decode(plain.slice(2, 2 + n)) || 'decrypted-file', data: plain.slice(2 + n) };
+}
+function setupDrop(drop, input, list, store) {
+  const show = () => list.textContent = store.files.length ? store.files.map(f => f.name).join(', ') : '';
+  const add = fs => { store.files = [...fs]; show(); };
+  drop.onclick = () => input.click(); drop.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') input.click(); };
+  input.onchange = () => add(input.files);
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); add(e.dataTransfer.files); };
+}
+const encStore = { files: [] }, decStore = { files: [] };
+setupDrop($('encDrop'), $('encFiles'), $('encList'), encStore);
+setupDrop($('decDrop'), $('decFiles'), $('decList'), decStore);
+const save = (name, data) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data])); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); };
+async function batch(store, passEl, out, fn, btn) {
+  if (!store.files.length) return msg(out, 'Choose at least one file.', true);
+  if (!passEl.value) return msg(out, 'Enter a password.', true);
+  btn.disabled = true; let done = 0, fail = [];
+  for (const f of store.files) {
+    msg(out, `Working on ${f.name} (${done + 1} of ${store.files.length})...`);
+    try { await fn(f, passEl.value); done++; } catch (e) { fail.push(f.name + ': ' + e.message); }
+  }
+  btn.disabled = false;
+  msg(out, `${done} file${done === 1 ? '' : 's'} done.` + (fail.length ? ' Failed: ' + fail.join('; ') : ''), !!fail.length && !done);
+}
+$('encGo').onclick = () => batch(encStore, $('encPass'), $('encOut'), async (f, p) => save(f.name + '.clyt', await encryptFile(f, p)), $('encGo'));
+$('decGo').onclick = () => batch(decStore, $('decPass'), $('decOut'), async (f, p) => { const r = await decryptFile(f, p); save(r.name, r.data); }, $('decGo'));
+</script>
+</body>
+</html>
